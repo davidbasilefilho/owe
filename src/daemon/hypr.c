@@ -32,6 +32,7 @@ struct owed_hypr {
     bool animations_off;
     bool shell_background_opened;
     int monitor_count;
+    int hdr_white;
     char covered[1024];
 };
 
@@ -153,6 +154,15 @@ done:
     return 0;
 }
 
+static int monitor_hdr_white(yyjson_val *monitor) {
+    const char *preset = yyjson_get_str(yyjson_obj_get(monitor, "colorManagementPreset"));
+    yyjson_val *brightness = yyjson_obj_get(monitor, "sdrBrightness");
+    double white = yyjson_get_num(yyjson_obj_get(monitor, "sdrMaxLuminance"));
+    if (!preset || strncmp(preset, "hdr", 3) != 0) return 0;
+    if (yyjson_is_num(brightness)) white *= yyjson_get_num(brightness);
+    return white >= 1 && white <= 10000 ? (int)(white + 0.5) : 0;
+}
+
 #define SCREENSAVER_NAMESPACE "org.omarchy.screensaver"
 
 static bool level_has_screensaver(yyjson_val *layers) {
@@ -188,6 +198,7 @@ static bool layers_has_screensaver(yyjson_doc *doc) {
 static void recompute(struct owed_hypr *h, bool check_drm) {
     bool fs = h->any_fullscreen, vis = h->any_window_visible, off = h->all_monitors_off;
     bool locked = h->locked, screensaver = h->screensaver;
+    int white = h->hdr_white;
     h->any_fullscreen = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, true);
     h->any_window_visible = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, false);
     owe_outputs_covered_list(h->clients_doc, h->monitors_doc, true, h->covered, sizeof(h->covered));
@@ -205,12 +216,17 @@ static void recompute(struct owed_hypr *h, bool check_drm) {
         yyjson_val *root = yyjson_doc_get_root(h->monitors_doc), *m;
         size_t i, n;
         int lit = 0;
+        h->hdr_white = 0;
         h->monitor_count = (int)yyjson_arr_size(root);
         yyjson_arr_foreach(root, i, n, m) {
             yyjson_val *dpms = yyjson_obj_get(m, "dpmsStatus");
             yyjson_val *blockers = yyjson_obj_get(m, "solitaryBlockedBy");
             bool powered = !dpms || (yyjson_is_bool(dpms) ? yyjson_get_bool(dpms) : yyjson_get_int(dpms) != 0);
-            if (!yyjson_get_bool(yyjson_obj_get(m, "disabled")) && powered) lit++;
+            if (!yyjson_get_bool(yyjson_obj_get(m, "disabled"))) {
+                int screen_white = monitor_hdr_white(m);
+                if (powered) lit++;
+                if (screen_white > h->hdr_white) h->hdr_white = screen_white;
+            }
             /* A held ext-session-lock is one reason a monitor cannot go
              * solitary. Omarchy's lock never tells logind, so this is the
              * lock state OWE can see. */
@@ -229,7 +245,7 @@ static void recompute(struct owed_hypr *h, bool check_drm) {
     if (check_drm) h->drm_off = owe_drm_all_off("/sys/class/drm");
     if (h->drm_off >= 0) h->all_monitors_off = h->drm_off != 0;
     if (fs != h->any_fullscreen || vis != h->any_window_visible || off != h->all_monitors_off ||
-        locked != h->locked || screensaver != h->screensaver)
+        locked != h->locked || screensaver != h->screensaver || white != h->hdr_white)
         owed_app_on_policy_changed();
 }
 
@@ -289,6 +305,8 @@ void owed_hypr_free(struct owed_hypr *h) {
     yyjson_doc_free(h->monitors_doc);
     free(h);
 }
+
+int owed_hypr_hdr_white(struct owed_hypr *h) { return h ? h->hdr_white : 0; }
 
 int owed_hypr_event_fd(struct owed_hypr *h) { return h ? h->event_fd : -1; }
 

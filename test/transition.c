@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <stdbool.h>
 #include <epoxy/gl.h>
 #include <EGL/egl.h>
@@ -244,6 +245,74 @@ static void verify(bool condition, const char *description) {
     /* A hung test is killed with this output still buffered. */
     fflush(stdout);
     if (!condition) failures++;
+}
+
+/* The 8 bit PQ code that a luma code has after white goes from 203 to white cd/m2. */
+static double raised_pq(int luma, double white) {
+    const double m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    double e = pow((luma - 16) / 219.0, 1 / m2);
+    double y = pow(pow(fmax(e - c1, 0) / (c2 - c3 * e), 1 / m1) * white / 203, m1);
+    return 255 * pow((c1 + c2 * y) / (1 + c3 * y), m2);
+}
+
+/* Five gray frames, each 10 luma codes brighter than the one before. */
+static void make_ramp(const char *path, int rate, int first, const char *transfer) {
+    char filter[512], log[2048];
+    snprintf(filter, sizeof(filter), "color=black:s=128x72:r=%d,trim=end_frame=5,format=yuv420p,geq=lum='%d+10*N':cb=128:cr=128,"
+             "setparams=range=tv:color_trc=%s:color_primaries=bt2020:colorspace=bt2020nc", rate, first, transfer);
+    char *mp4[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", filter, "-c:v", "libx264", "-threads", "1",
+                   "-qp", "4", "-pix_fmt", "yuv420p", (char *)path, NULL};
+    CHECK(owe_spawn_capture("ffmpeg", mp4, log, sizeof(log), 10000) == 0);
+}
+
+/* An HDR intro runs into its HDR loop and the loop into itself: every frame
+ * once, in order, none held or cut short, each with the white of ordinary windows. */
+static void verify_hdr_chain(void) {
+    char intro[256], loop[256], sdr[256];
+    int seen[32], runs = 0, wrong = 0;
+    int64_t since[32], longest = 0, first = 0;
+    snprintf(intro, sizeof(intro), "%s/hdr-intro.mp4", root);
+    snprintf(loop, sizeof(loop), "%s/hdr-loop.mp4", root);
+    snprintf(sdr, sizeof(sdr), "%s/sdr-loop.mp4", root);
+    make_ramp(intro, 50, 55, "smpte2084");
+    make_ramp(loop, 20, 105, "smpte2084");
+    make_ramp(sdr, 20, 105, "bt709");
+    CHECK(owe_mpv_load_chained(app.mpv, intro, loop) == 0);
+    owe_mpv_set_paused(app.mpv, false);
+    int64_t deadline = now_ms() + 10000;
+    while (runs < 17 && now_ms() < deadline) {
+        unsigned char pixel[4];
+        if (owe_mpv_process_updates(app.mpv) && owe_mpv_has_frame(app.mpv)) {
+            CHECK(owe_mpv_set_hdr(app.mpv, true, 600, 500));
+            owe_mpv_render_output(app.mpv, &outputs[0]);
+            glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            owe_mpv_report_swap(app.mpv);
+            /* The last picture of the video before can still be drawn once. */
+            if (runs ? abs(pixel[0] - seen[runs - 1]) > 4 : pixel[0] < 70) {
+                since[runs] = now_ms();
+                seen[runs++] = pixel[0];
+            }
+        }
+        usleep(2000);
+    }
+    for (int i = 0; i < runs; i++) {
+        int luma = i < 5 ? 55 + 10 * i : 105 + 10 * ((i - 5) % 5);
+        if (fabs(seen[i] - raised_pq(luma, 500)) > 4) wrong++;
+        /* The first frame waits for the decoder to start. */
+        if (i > 1 && since[i] - since[i - 1] > longest) longest = since[i] - since[i - 1];
+    }
+    if (runs > 6) first = since[6] - since[5];
+    printf("HDR chain: %d frames, %d wrong, longest %" PRId64 " ms, first of the loop %" PRId64 " ms, "
+           "last of the intro %d, first of the loop %d\n",
+           runs, wrong, longest, first, runs > 5 ? seen[4] : 0, runs > 5 ? seen[5] : 0);
+    verify(runs == 17 && wrong == 0, "an HDR intro and its loop show every frame in order with the white kept");
+    verify(longest < 100, "no frame of an HDR intro and its loop is held for the time of two");
+    verify(first >= 35, "the first frame of a loop slower than its intro keeps its own time");
+    CHECK(owe_mpv_load_chained(app.mpv, intro, sdr) == 0);
+    verify(!app.mpv->intro_chained && app.mpv->file_hdr, "an HDR intro is not chained to an SDR loop");
+    unlink(intro);
+    unlink(loop);
+    unlink(sdr);
 }
 
 static void verify_mixed_snapshot(int expected_w, int expected_h, const char *description) {
@@ -705,6 +774,394 @@ int main(void) {
     }
     await_eof();
     verify(owe_mpv_eof(app.mpv), "a prepared intro plays once rather than looping");
+    {
+        /* PQ code 148 of 255 is about 203 cd/m2, the white of an HDR screen.
+         * An HDR output gets it as it is, and an sRGB output gets it brighter. */
+        char bright[256], snapshot[256], log[2048];
+        unsigned char hdr[4], overlay[4], sdr[4], saved[3] = {0};
+        snprintf(bright, sizeof(bright), "%s/bright.mp4", root);
+        char *mp4[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0x949494:s=128x72:r=30:d=3,"
+                       "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
+                       "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-x264-params",
+                       "mastering-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(2100000,1)",
+                       bright, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", mp4, log, sizeof(log), 10000) == 0);
+        verify(!owe_mpv_set_hdr(app.mpv, true, 0, 203), "an sRGB video never renders as HDR");
+        snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", bright);
+        command(line);
+        await_video();
+        run_ms(100);
+        memcpy(sdr, samples[0], sizeof(sdr));
+        verify(owe_mpv_set_hdr(app.mpv, true, 0, 203), "a PQ video renders as HDR where a screen shows it");
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, hdr);
+        unsigned char peak[4];
+        owe_mpv_set_hdr(app.mpv, true, 600, 203);
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, peak);
+        printf("PQ white on a screen of 600 cd/m2: %u\n", peak[0]);
+        verify(abs(peak[0] - 148) <= 3, "the peak of the screen leaves the white of HDR video alone");
+        /* 500 cd/m2 is code 172. The screen reaches 600 cd/m2, code 177. */
+        unsigned char raised[4], limited[4], raised_still[4];
+        owe_mpv_set_hdr(app.mpv, true, 600, 500);
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, raised);
+        owe_mpv_set_hdr(app.mpv, true, 600, 1000);
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, limited);
+        printf("PQ white at 500 cd/m2: %u, at 1000 on a screen of 600: %u\n", raised[0], limited[0]);
+        verify(abs(raised[0] - 172) <= 3, "HDR video has the white that the user gave ordinary windows");
+        verify(limited[0] <= 178, "HDR video is never brighter than the screen");
+        snprintf(snapshot, sizeof(snapshot), "%s/bright.ppm", root);
+        CHECK(owe_mpv_snapshot(app.mpv, snapshot, 128, 72) == 0);
+        FILE *file = fopen(snapshot, "rb");
+        CHECK(file && fseek(file, -3, SEEK_END) == 0 && fread(saved, 1, 3, file) == 3);
+        fclose(file);
+        const uint8_t white[] = {255, 255, 255, 255};
+        GLuint texture = owe_egl_tex_from_rgba(app.egl, white, 1, 1);
+        outputs[0].hdr = true;
+        outputs[0].hdr_white = 203;
+        owe_egl_draw_texture(app.egl, &outputs[0], texture, 1, 1, 1);
+        outputs[0].hdr_white = 500;
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, overlay);
+        owe_egl_draw_texture(app.egl, &outputs[0], texture, 1, 1, 1);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, raised_still);
+        outputs[0].hdr = false;
+        owe_egl_tex_free(app.egl, texture);
+        printf("PQ white: HDR %u, sRGB %u, snapshot %u, still on HDR %u\n", hdr[0], sdr[0], saved[0], overlay[0]);
+        verify(abs(hdr[0] - 148) <= 2 && abs(hdr[2] - 148) <= 2, "an HDR output gets the PQ values of the video");
+        verify(abs(overlay[0] - 148) <= 2 && abs(overlay[2] - 148) <= 2, "a still over HDR video has the same white");
+        verify(abs(raised_still[0] - raised[0]) <= 3, "and it follows the white of ordinary windows too");
+        verify(sdr[0] > 170 && abs(saved[0] - sdr[0]) <= 2, "sRGB outputs and snapshots of an HDR video are tone mapped");
+        unlink(snapshot);
+        unlink(bright);
+        verify_hdr_chain();
+    }
+
+    /* A theme intro with a matching theme loop chains directly into the loop
+     * in one EDL: its last frame runs straight into the loop's first frame
+     * without a held still or dark flash, and the loop never replays the intro. */
+    {
+        char intro_clip[256], loop_clip[256], corrupt_loop[256], log[1024];
+        snprintf(intro_clip, sizeof(intro_clip), "%s/intro-seam.mp4", root);
+        snprintf(loop_clip, sizeof(loop_clip), "%s/loop-seam.mp4", root);
+        snprintf(corrupt_loop, sizeof(corrupt_loop), "%s/loop-corrupt.mp4", root);
+        char *mk_intro[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                            "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_clip, NULL};
+        char *mk_loop[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                           "color=blue:s=128x72:r=10:d=0.1[a];color=yellow:s=128x72:r=10:d=0.4[b];[a][b]concat=n=2",
+                           "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", loop_clip, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", mk_intro, log, sizeof(log), 10000) == 0);
+        CHECK(owe_spawn_capture("ffmpeg", mk_loop, log, sizeof(log), 10000) == 0);
+
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                 intro_clip, loop_clip);
+        command(line);
+        await_video();
+        char colour[512];
+        int length[512], runs = 0;
+        bool saw_dark = false;
+        bool saw_red_after_loop = false;
+        bool saw_intro_red = false;
+        bool entered_loop = false;
+        int64_t chain_deadline = now_ms() + 8000;
+        while (runs < 500 && now_ms() < chain_deadline) {
+            tick();
+            unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+            char c = r > 150 && g > 150 && b < 100 ? 'y' :
+                     r > 150 && g < 100 && b < 100 ? 'r' :
+                     g > 80 && r < 100 && b < 100 ? 'g' :
+                     b > 150 && r < 100 && g < 100 ? 'b' : '?';
+            if (r + g + b < 80) saw_dark = true;
+            if (c == 'r') saw_intro_red = true;
+            if (saw_intro_red && (c == 'b' || c == 'y')) entered_loop = true;
+            if (entered_loop && c == 'r') saw_red_after_loop = true;
+            if (runs > 0 && colour[runs - 1] == c) length[runs - 1]++;
+            else { colour[runs] = c; length[runs] = 1; runs++; }
+            if (runs >= 5 && colour[runs - 1] == 'y' && colour[runs - 2] == 'b' &&
+                colour[runs - 3] == 'y' && colour[runs - 4] == 'b') break;
+        }
+        int seam_idx = -1;
+        for (int k = 1; k + 1 < runs; k++) {
+            if (colour[k - 1] == 'r' && colour[k] == 'g' && colour[k + 1] == 'b') {
+                seam_idx = k;
+                break;
+            }
+        }
+        bool seam_smooth = seam_idx > 0 && length[seam_idx] >= 1 &&
+                           length[seam_idx + 1] >= 1 &&
+                           length[seam_idx] <= length[seam_idx + 1] * 3 + 2;
+        printf("Chained intro->loop seam: idx=%d green=%d blue=%d runs=%d app.intro=%d path=%s pos=%.3f\n",
+               seam_idx, seam_idx > 0 ? length[seam_idx] : 0,
+               seam_idx > 0 ? length[seam_idx + 1] : 0, runs, app.intro, app.current_path,
+               owe_mpv_time_pos(app.mpv));
+        verify(seam_smooth && !saw_dark && !saw_red_after_loop,
+               "a chained intro flows directly from its last frame into the loop without a held frame or replay");
+        verify(!app.intro && strcmp(app.current_path, loop_clip) == 0 &&
+               owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) &&
+               owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+               "chained handoff updates renderer state and folds loop position into one copy");
+        {
+            char *option = mpv_get_property_string(app.mpv->handle, "title");
+            verify(option && strcmp(option, "owe") == 0 && !strstr(option, "${"),
+                   "a chained intro-to-loop EDL keeps mpv's constant window title");
+            mpv_free(option);
+        }
+
+        /* Seek to the last copy of playlist item 0 and verify it advances to
+         * playlist item 1 (the pure-loop EDL) without replaying the intro, then
+         * seek to the end of item 1 and verify loop-file=inf repeats the loop
+         * with time_pos folded into one copy. */
+        {
+            char pos_arg[64];
+            double tail0 = app.mpv->intro_length + app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f", tail0);
+            const char *seek0[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek0) >= 0);
+            bool reached_item1 = false;
+            bool replayed_intro = false;
+            int64_t wrap_deadline = now_ms() + 8000;
+            while (now_ms() < wrap_deadline) {
+                tick();
+                unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                if (r > 150 && g < 100 && b < 100) replayed_intro = true;
+                if (app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) &&
+                    app.mpv->intro_length == 0.0) {
+                    reached_item1 = true;
+                    break;
+                }
+            }
+            verify(reached_item1 && !replayed_intro && !app.intro && !owe_mpv_eof(app.mpv) &&
+                   strcmp(app.current_path, loop_clip) == 0 &&
+                   owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                   "chained playback advances to the pure-loop playlist item without replaying the intro");
+
+            double tail1 = app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f", tail1);
+            const char *seek1[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek1) >= 0);
+            bool wrapped_item1 = false;
+            int64_t repeat_deadline = now_ms() + 8000;
+            while (now_ms() < repeat_deadline) {
+                tick();
+                unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                if (r > 150 && g < 100 && b < 100) replayed_intro = true;
+                double raw = -1.0;
+                if (mpv_get_property(app.mpv->handle, "time-pos", MPV_FORMAT_DOUBLE, &raw) >= 0 &&
+                    raw >= 0.0 && raw < app.mpv->copy_length * 2.0) {
+                    wrapped_item1 = true;
+                    break;
+                }
+            }
+            verify(wrapped_item1 && !replayed_intro && !owe_mpv_eof(app.mpv) &&
+                   owe_mpv_ready(app.mpv) && app.mpv->playlist_pos == 1 &&
+                   owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                   "the pure-loop playlist item repeats indefinitely without replaying the intro");
+        }
+
+        /* A prepared login intro with a chained loop stays paused offscreen,
+         * then plays straight through into the loop on intro-start. */
+        command("{\"cmd\":\"park\"}");
+        swaps = outputs[0].swaps;
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"next\":\"%s\"}",
+                 intro_clip, loop_clip);
+        command(line);
+        await_video();
+        run_ms(150);
+        verify(app.preparing && owe_mpv_is_paused(app.mpv) && outputs[0].swaps == swaps,
+               "a prepared chained intro stays paused offscreen");
+        command("{\"cmd\":\"intro-start\"}");
+        int64_t prep_deadline = now_ms() + 8000;
+        while ((app.intro || strcmp(app.current_path, loop_clip) != 0) && now_ms() < prep_deadline) tick();
+        verify(!app.intro && strcmp(app.current_path, loop_clip) == 0 &&
+               owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) && outputs[0].swaps > swaps,
+               "a prepared chained intro hands off directly into its loop after intro-start");
+
+        /* A theme switch renames the loop between preparing and starting. The
+         * loop plays under its new name, in the later playlist item too. */
+        {
+            char moved_loop[sizeof(loop_clip) + 8], pos_arg[64], fd_path[64];
+            command("{\"cmd\":\"park\"}");
+            int loop_fd = open(loop_clip, O_RDONLY | O_CLOEXEC);
+            CHECK(loop_fd >= 0);
+            snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", loop_fd);
+            snprintf(line, sizeof(line),
+                     "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"next\":\"%s\"}",
+                     intro_clip, fd_path);
+            command(line);
+            /* Rename immediately after load, before the decoder reaches ready,
+             * matching a theme switch that moves its staged directory right
+             * after owe intro-prepare returns. */
+            snprintf(moved_loop, sizeof(moved_loop), "%s.moved", loop_clip);
+            CHECK(rename(loop_clip, moved_loop) == 0);
+            await_video();
+            snprintf(line, sizeof(line), "{\"cmd\":\"intro-start\",\"next\":\"%s\"}", moved_loop);
+            command(line);
+            close(loop_fd);
+            int64_t moved_deadline = now_ms() + 8000;
+            while ((app.intro || strcmp(app.current_path, moved_loop) != 0) && now_ms() < moved_deadline) tick();
+            bool followed = !app.intro && strcmp(app.current_path, moved_loop) == 0;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f",
+                     app.mpv->intro_length + app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1);
+            const char *seek[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek) >= 0);
+            moved_deadline = now_ms() + 8000;
+            while (!(app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && app.mpv->intro_length == 0.0) &&
+                   now_ms() < moved_deadline) tick();
+            verify(followed && app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && !*app.mpv->error,
+                   "a loop renamed after its intro was prepared still follows it and repeats");
+            CHECK(rename(moved_loop, loop_clip) == 0);
+        }
+
+        /* A chained loop whose container header is valid but whose video frames
+         * are corrupt still lets the intro play, then reports EOF + next_failed. */
+        FILE *in = fopen(loop_clip, "rb");
+        CHECK(in);
+        CHECK(fseek(in, 0, SEEK_END) == 0);
+        long sz = ftell(in);
+        CHECK(sz > 64);
+        rewind(in);
+        unsigned char *buf = malloc((size_t)sz);
+        CHECK(buf && fread(buf, 1, (size_t)sz, in) == (size_t)sz);
+        fclose(in);
+        for (long i = 4; i + 4 < sz; i++) {
+            if (memcmp(buf + i, "mdat", 4) == 0) {
+                unsigned msize = ((unsigned)buf[i - 4] << 24) | ((unsigned)buf[i - 3] << 16) |
+                                 ((unsigned)buf[i - 2] << 8) | (unsigned)buf[i - 1];
+                for (unsigned j = 4; j < msize && i + (long)j < sz; j++) buf[i + (long)j] = 0;
+                break;
+            }
+        }
+        FILE *out = fopen(corrupt_loop, "wb");
+        CHECK(out && fwrite(buf, 1, (size_t)sz, out) == (size_t)sz && fclose(out) == 0);
+        free(buf);
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                 intro_clip, corrupt_loop);
+        command(line);
+        await_eof();
+        verify(owe_mpv_eof(app.mpv) && owe_mpv_next_failed(app.mpv) && app.intro &&
+               strcmp(app.current_path, intro_clip) == 0,
+               "a corrupt chained loop still finishes the intro and reports next_failed");
+
+        /* Internal source chapters in an intro MP4 or MKV must not trigger an
+         * early switch to the loop (even when the loop also has a chapter at 0
+         * or fails to decode any frames). */
+        {
+            char intro_meta[256], loop_meta[256], intro_ch_mp4[256], intro_ch_mkv[256], loop_ch_mp4[256];
+            snprintf(intro_meta, sizeof(intro_meta), "%s/intro-chapters.txt", root);
+            snprintf(loop_meta, sizeof(loop_meta), "%s/loop-chapters.txt", root);
+            snprintf(intro_ch_mp4, sizeof(intro_ch_mp4), "%s/intro-chapters.mp4", root);
+            snprintf(intro_ch_mkv, sizeof(intro_ch_mkv), "%s/intro-chapters.mkv", root);
+            snprintf(loop_ch_mp4, sizeof(loop_ch_mp4), "%s/loop-chapters.mp4", root);
+            FILE *mf = fopen(intro_meta, "wb");
+            CHECK(mf);
+            fputs(";FFMETADATA1\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=200\ntitle=Start\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=200\nEND=400\ntitle=Mid\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=400\nEND=500\ntitle=End\n",
+                  mf);
+            CHECK(fclose(mf) == 0);
+            mf = fopen(loop_meta, "wb");
+            CHECK(mf);
+            fputs(";FFMETADATA1\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=250\ntitle=Loop Start\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=250\nEND=500\ntitle=Loop Mid\n",
+                  mf);
+            CHECK(fclose(mf) == 0);
+
+            char *mk_ch_mp4[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", intro_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_ch_mp4, NULL
+            };
+            char *mk_ch_mkv[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", intro_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_ch_mkv, NULL
+            };
+            char *mk_loop_ch[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=blue:s=128x72:r=10:d=0.1[a];color=yellow:s=128x72:r=10:d=0.4[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", loop_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", loop_ch_mp4, NULL
+            };
+            CHECK(owe_spawn_capture("ffmpeg", mk_ch_mp4, log, sizeof(log), 10000) == 0);
+            CHECK(owe_spawn_capture("ffmpeg", mk_ch_mkv, log, sizeof(log), 10000) == 0);
+            CHECK(owe_spawn_capture("ffmpeg", mk_loop_ch, log, sizeof(log), 10000) == 0);
+
+            const char *chapter_intros[] = {intro_ch_mp4, intro_ch_mkv};
+            const char *chapter_labels[] = {
+                "an MP4 intro with internal chapters hands off only when the loop segment begins",
+                "an MKV intro with internal chapters hands off only when the loop segment begins",
+            };
+            for (int ci = 0; ci < 2; ci++) {
+                snprintf(line, sizeof(line),
+                         "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                         chapter_intros[ci], loop_ch_mp4);
+                command(line);
+                await_video();
+                bool early_handoff = false;
+                bool saw_mid_chapter_as_intro = false;
+                bool handed_off = false;
+                int64_t ch_deadline = now_ms() + 8000;
+                while (now_ms() < ch_deadline) {
+                    tick();
+                    unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                    bool is_intro_color = (r > 150 && g < 100 && b < 100) ||
+                                          (g > 80 && r < 100 && b < 100);
+                    if (app.intro && app.mpv->loop_chapter > 1 &&
+                        app.mpv->chapter >= 1 && app.mpv->chapter < app.mpv->loop_chapter) {
+                        saw_mid_chapter_as_intro = true;
+                    }
+                    if (!app.intro && is_intro_color) early_handoff = true;
+                    if (!app.intro && strcmp(app.current_path, loop_ch_mp4) == 0 &&
+                        ((b > 150 && r < 100 && g < 100) || (r > 150 && g > 150 && b < 100))) {
+                        handed_off = true;
+                        break;
+                    }
+                }
+                verify(handed_off && !early_handoff && saw_mid_chapter_as_intro &&
+                       app.mpv->loop_chapter > 1 && !owe_mpv_eof(app.mpv) &&
+                       owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                       chapter_labels[ci]);
+            }
+
+            snprintf(line, sizeof(line),
+                     "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                     intro_ch_mp4, corrupt_loop);
+            command(line);
+            await_eof();
+            verify(owe_mpv_eof(app.mpv) && owe_mpv_next_failed(app.mpv) && app.intro &&
+                   app.mpv->loop_chapter > 1 && strcmp(app.current_path, intro_ch_mp4) == 0,
+                   "an intro with internal chapters and a corrupt loop still reports next_failed");
+
+            unlink(intro_meta);
+            unlink(loop_meta);
+            unlink(intro_ch_mp4);
+            unlink(intro_ch_mkv);
+            unlink(loop_ch_mp4);
+        }
+
+        /* An unreadable optional next loop never rejects the intro load. */
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"/no-such-owe-loop.mp4\"}",
+                 intro_clip);
+        command(line);
+        await_eof();
+        verify(owe_mpv_eof(app.mpv) && !owe_mpv_next_failed(app.mpv) && app.intro,
+               "an unavailable optional next loop falls back to a normal one-shot intro");
+
+        unlink(intro_clip);
+        unlink(loop_clip);
+        unlink(corrupt_loop);
+    }
+
     command("{\"cmd\":\"park\"}");
     swaps = outputs[0].swaps;
     run_ms(100);

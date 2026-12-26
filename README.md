@@ -145,7 +145,7 @@ Commands:
 Commands:
 
 - `{"cmd":"hello"}` — reply `{"status":"ok","version":1}`.
-- `{"cmd":"load","path":"/abs/file","kind":"video|still"}` — load media. `"once":true` and `"mute":true` load a one-shot intro. `"prepare":true` decodes a paused opening frame offscreen instead.
+- `{"cmd":"load","path":"/abs/file","kind":"video|still"}` — load media. `"once":true` and `"mute":true` load a one-shot intro. `"prepare":true` decodes a paused opening frame offscreen instead. Add `"next":"/abs/loop.mp4"` to a one-shot or prepared intro to chain directly into its matching theme loop without fading to a still.
 - Add `"from":"/abs/still.png"` to a video load to fade that still into the video. Add `"hold":true` to keep the still opaque over the playing video until `transition-start`.
 - Add `"async":true` to a still load for an immediate acknowledgement.
   Poll `status` until `ready` is true and `path` matches the request.
@@ -161,7 +161,7 @@ Commands:
 - `{"cmd":"fade","ms":250}` — set the still fade length.
 - `{"cmd":"transition-start"}` — start the fade of a held transition still.
 - `{"cmd":"intro-show"}` — reveal a loaded intro once its outgoing still is ready.
-- `{"cmd":"intro-start"}` — resume a prepared intro and play it once.
+- `{"cmd":"intro-start"}` — resume a prepared intro and play it once. Add `"next":"/abs/loop.mp4"` if the chained theme loop moved after preparation.
 - `{"cmd":"intro-finish","path":"/abs/still.png","ms":750}` — fade the final intro frame into a still and hold it for the shell handoff.
 - `{"cmd":"feed"}` — start muted video output to the lock feed.
 - `{"cmd":"feed-stop"}` — stop the lock feed and release its buffers.
@@ -288,6 +288,12 @@ media is silent. Source files remain intact.
   renderer even when video firmware is installed. Other GPUs use
   `hwdec=auto-safe`. Override the decoder with the `OWE_HWDEC` environment
   variable.
+- A PQ or HLG video in an MP4 or Matroska file that names its curve in the
+  header plays as HDR when a screen is in HDR mode and the compositor supports
+  `wp_color_management_v1` with BT.2020 PQ. The compositor converts it for the
+  screens that are not. White is as bright as Hyprland's `sdr_max_luminance`
+  makes ordinary windows, and nothing is brighter than the screen. In every other case, and in the lock feed and
+  snapshots, `libmpv` tone maps it to sRGB.
 - The renderer uses desktop OpenGL 3.2 or later. If the driver has no
   such context, as on some ARM SoCs, the renderer uses OpenGL ES 3.0 or later.
 - `libmpv` runs without its lua scripts. The ytdl hook, stats overlay,
