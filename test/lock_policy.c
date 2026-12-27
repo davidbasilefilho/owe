@@ -5,7 +5,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 struct owed_power { bool locked; bool sleeping; bool battery; int fd; int64_t retry_at; };
-struct owed_hypr { bool locked; bool off; bool fullscreen; int event_fd; int monitor_refreshes; };
+struct owed_hypr { bool locked; bool off; bool fullscreen; int event_fd; int monitor_refreshes; int hdr_white; };
 struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; int loads; bool down; bool last_hold; bool late_ready; };
 static char covered_names[1024];
 static int skip_sends;
@@ -43,6 +43,7 @@ bool owed_hypr_all_monitors_off(struct owed_hypr *h) { return h && h->off; }
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->fullscreen; }
 bool owed_hypr_any_window_visible(struct owed_hypr *h) { (void)h; return false; }
 bool owed_hypr_animations_off(struct owed_hypr *h) { (void)h; return false; }
+int owed_hypr_hdr_white(struct owed_hypr *h) { return h ? h->hdr_white : 0; }
 int owed_hypr_event_fd(struct owed_hypr *h) { return h ? h->event_fd : -1; }
 void owed_hypr_refresh_monitors(struct owed_hypr *h) { if (h) h->monitor_refreshes++; }
 int owed_render_is_alive(struct owed_supervisor *s) { return s != NULL && !s->down; }
@@ -438,6 +439,19 @@ int main(void) {
     CHECK(skip_sends == 3 && !*g_last_skip && strstr(supervisor_last, "\"outputs\":[]"));
     sync_output_skips();
     CHECK(skip_sends == 3);
+    /* The renderer is told the white of the HDR screens once, and again when
+     * it changes. Without one, there is nothing to tell. */
+    skip_sends = 0;
+    sync_hdr_white();
+    CHECK(skip_sends == 0);
+    g_app.hypr->hdr_white = 500;
+    sync_hdr_white();
+    sync_hdr_white();
+    CHECK(skip_sends == 1 && strstr(supervisor_last, "\"nits\":500"));
+    g_app.hypr->hdr_white = 0;
+    sync_hdr_white();
+    CHECK(skip_sends == 1);
+    skip_sends = 3;
     /* A warm renderer loading behind the shell's still skips no output, so it
      * draws the frame that reports it ready, and gets the covered list once
      * it takes over (#45). */

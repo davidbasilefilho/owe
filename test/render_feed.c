@@ -22,8 +22,9 @@ void owe_mpv_set_paused(struct owe_mpv *mpv, bool paused) {
     mpv->paused = paused;
     if (!paused) mpv->resumes++;
 }
-bool owe_mpv_set_hdr(struct owe_mpv *mpv, bool allowed, unsigned peak) {
+bool owe_mpv_set_hdr(struct owe_mpv *mpv, bool allowed, unsigned peak, unsigned white) {
     (void)peak;
+    (void)white;
     return mpv->hdr = allowed;
 }
 void owe_mpv_stop(struct owe_mpv *mpv) { mpv->stopped = true; }

@@ -171,7 +171,7 @@ static void start_feed(owe_app_t *app) {
         owe_feed_start(app->feed);
         app->feeding = true;
         /* The lock screen takes the frames as sRGB. */
-        owe_mpv_set_hdr(app->mpv, false, 0);
+        owe_mpv_set_hdr(app->mpv, false, 0, 0);
         app->paused = false;
         owe_mpv_set_muted(app->mpv, true);
         owe_mpv_set_paused(app->mpv, !owe_feed_has_clients(app->feed));
@@ -445,6 +445,14 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
             owe_wayland_set_skipped(app->wl, names);
         }
         send_ok(c, NULL);
+    } else if (strcmp(cmd, "hdr-white") == 0) {
+        yyjson_val *nits = yyjson_obj_get(root, "nits");
+        if (app && yyjson_is_int(nits) && yyjson_get_sint(nits) >= 1 &&
+            yyjson_get_sint(nits) <= 10000) {
+            app->hdr_white = (int)yyjson_get_sint(nits);
+            owe_app_request_render();
+            send_ok(c, NULL);
+        } else send_err(c, "White must be an integer from 1 to 10000");
     } else if (strcmp(cmd, "fade") == 0) {
         yyjson_val *vms = yyjson_obj_get(root, "ms");
         if (app && vms && yyjson_is_int(vms) && yyjson_get_sint(vms) >= 0 &&

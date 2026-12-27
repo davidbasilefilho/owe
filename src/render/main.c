@@ -15,6 +15,7 @@
 #include <malloc.h>
 #endif
 
+#include "color.h"
 #include "egl.h"
 #include "feed.h"
 #include "render_ipc.h"
@@ -167,6 +168,7 @@ int main(int argc, char **argv) {
         return fail_init();
     }
     g_app.fade_ms = 250;
+    g_app.hdr_white = OWE_PQ_WHITE;
     g_app.ipc = owe_render_ipc_new(socket_path);
     if (!g_app.ipc) {
         OWE_ERROR("ipc init failed");

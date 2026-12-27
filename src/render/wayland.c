@@ -753,7 +753,8 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
         return;
     }
     want_video = app->mpv && owe_mpv_has_video(app->mpv) && !app->paused;
-    hdr = owe_mpv_set_hdr(app->mpv, want_hdr(wl, app), owe_color_peak(wl->color));
+    hdr = owe_mpv_set_hdr(app->mpv, want_hdr(wl, app), owe_color_peak(wl->color),
+                          (unsigned)app->hdr_white);
     {
         int need_frame_cb = (app->still && owe_still_has_image(app->still) &&
                              owe_still_needs_frames(app->still)) ||
@@ -776,6 +777,7 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                 continue;
             }
             if (!owe_egl_set_output_hdr(app->egl, out, hdr)) continue;
+            out->hdr_white = app->hdr_white;
             out->frame_pending = 0;
             if (app->intro_waiting && app->transition &&
                 owe_still_has_image(app->transition)) {

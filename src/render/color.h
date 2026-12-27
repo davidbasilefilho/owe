@@ -3,6 +3,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Where a PQ video has its white, in cd/m2 (ITU-R BT.2408). */
+#define OWE_PQ_WHITE 203
+
 struct wl_output;
 struct wl_registry;
 struct wl_surface;

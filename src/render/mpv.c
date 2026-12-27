@@ -16,10 +16,12 @@
 #include <mpv/render.h>
 #include <mpv/render_gl.h>
 
+#include "color.h"
 #include "egl.h"
 #include "log.h"
 #include "render.h"
 #include "wayland.h"
+#include "xdg.h"
 
 struct owe_mpv {
     struct owe_wayland *wl;
@@ -38,6 +40,7 @@ struct owe_mpv {
     bool hdr;
     /* The brightest HDR screen in cd/m2, or 0 when unknown. */
     unsigned hdr_peak;
+    unsigned hdr_white;
     bool paused;
     bool pause_known;
     bool ready;
@@ -547,19 +550,62 @@ static bool file_is_hdr(const char *path) {
     return hdr;
 }
 
+/* A PQ video has its white at 203 cd/m2, and the compositor shows it as it is.
+ * This moves white to where the user has it. mpv has fit the video into the
+ * peak before that, so nothing gets brighter than the screen. */
+static const char *white_shader =
+    "//!HOOK OUTPUT\n"
+    "//!BIND HOOKED\n"
+    "//!DESC HDR white\n"
+    "vec4 hook() {\n"
+    "    vec4 color = HOOKED_texOff(0);\n"
+    "    vec3 c = pow(clamp(color.rgb, 0.0, 1.0), vec3(1.0 / 78.84375));\n"
+    "    c = pow(max(c - 0.8359375, 0.0) / (18.8515625 - 18.6875 * c), vec3(1.0 / 0.1593017578125));\n"
+    "    c = pow(min(c * %u.0 / %d.0, 1.0), vec3(0.1593017578125));\n"
+    "    color.rgb = pow((0.8359375 + 18.8515625 * c) / (1.0 + 18.6875 * c), vec3(78.84375));\n"
+    "    return color;\n"
+    "}\n";
+
+/* mpv reads shaders only from local files, and keeps each path it has read. */
+static bool write_white_shader(char *path, size_t len, unsigned white) {
+    char dir[PATH_MAX - 64];
+    if (owe_xdg_runtime_dir(dir, sizeof(dir)) != 0) return false;
+    snprintf(path, len, "%s/owe", dir);
+    if (owe_mkdir_p(path) != 0) return false;
+    snprintf(path, len, "%s/owe/hdr-white-%u.glsl", dir, white);
+    FILE *file = fopen(path, "w");
+    if (!file) return false;
+    bool ok = fprintf(file, white_shader, white, OWE_PQ_WHITE) > 0;
+    return fclose(file) == 0 && ok;
+}
+
 static void set_target_hdr(struct owe_mpv *m, bool hdr) {
     char peak[16] = "auto";
-    if (hdr && m->hdr_peak) snprintf(peak, sizeof(peak), "%u", m->hdr_peak);
+    char shader[PATH_MAX] = "";
+    bool gain = hdr && m->hdr_white && m->hdr_white != OWE_PQ_WHITE;
+    if (gain && !write_white_shader(shader, sizeof(shader), m->hdr_white)) {
+        OWE_WARN("cannot write the HDR shader, white stays at %d cd/m2", OWE_PQ_WHITE);
+        gain = false;
+    }
+    if (hdr && m->hdr_peak) {
+        unsigned most = gain ? m->hdr_peak * OWE_PQ_WHITE / m->hdr_white : m->hdr_peak;
+        snprintf(peak, sizeof(peak), "%u", most < 10 ? 10 : most);
+    }
+    mpv_node item = { .format = MPV_FORMAT_STRING, .u.string = shader };
+    mpv_node_list list = { .num = gain ? 1 : 0, .values = &item };
+    mpv_node shaders = { .format = MPV_FORMAT_NODE_ARRAY, .u.list = &list };
+    mpv_set_property(m->handle, "glsl-shaders", MPV_FORMAT_NODE, &shaders);
     mpv_set_property_string(m->handle, "target-peak", peak);
     mpv_set_property_string(m->handle, "target-trc", hdr ? "pq" : "auto");
     mpv_set_property_string(m->handle, "target-prim", hdr ? "bt.2020" : "auto");
 }
 
-bool owe_mpv_set_hdr(struct owe_mpv *m, bool allowed, unsigned peak) {
+bool owe_mpv_set_hdr(struct owe_mpv *m, bool allowed, unsigned peak, unsigned white) {
     if (!m) return false;
     bool hdr = allowed && m->has_video && m->file_hdr;
-    if (hdr != m->hdr || (hdr && peak != m->hdr_peak)) {
+    if (hdr != m->hdr || (hdr && (peak != m->hdr_peak || white != m->hdr_white))) {
         m->hdr_peak = peak;
+        m->hdr_white = white;
         set_target_hdr(m, hdr);
         m->hdr = hdr;
         OWE_INFO("mpv renders %s", hdr ? "HDR" : "SDR");

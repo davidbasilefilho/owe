@@ -10,7 +10,6 @@
 
 /* The PQ range in cd/m2, with the black in steps of 0.0001 as the protocol has it. */
 #define PQ_MIN 50
-#define PQ_WHITE 203
 #define PQ_MAX 10000
 
 struct owe_color {
@@ -104,7 +103,7 @@ static void describe_pq(struct owe_color *color) {
     wp_image_description_creator_params_v1_set_primaries_named(
         params, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
     if (peak && color->has_luminances) {
-        wp_image_description_creator_params_v1_set_luminances(params, PQ_MIN, peak, PQ_WHITE);
+        wp_image_description_creator_params_v1_set_luminances(params, PQ_MIN, peak, OWE_PQ_WHITE);
     }
     if (peak && color->has_mastering) {
         wp_image_description_creator_params_v1_set_mastering_luminance(params, PQ_MIN, peak);
@@ -248,7 +247,7 @@ static void info_target_luminance(void *data, struct wp_image_description_info_v
     (void)info;
     (void)min_lum;
     /* A peak below white or at the end of PQ is a default, not the screen. */
-    out->described_peak = max_lum > PQ_WHITE && max_lum < PQ_MAX ? max_lum : 0;
+    out->described_peak = max_lum > OWE_PQ_WHITE && max_lum < PQ_MAX ? max_lum : 0;
 }
 
 static const struct wp_image_description_info_v1_listener info_listener = {

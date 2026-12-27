@@ -47,6 +47,8 @@ typedef struct owe_output {
     void *egl_surface;
     /* The surface takes HDR video: 10 bits per color in BT.2020 PQ. */
     bool hdr;
+    /* The brightness of white on that surface, in cd/m2. */
+    int hdr_white;
     struct owe_color_output *color;
     int egl_w;
     int egl_h;

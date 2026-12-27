@@ -24,6 +24,8 @@ typedef struct owe_app {
     bool intro_waiting;
     bool preparing;
     int fade_ms;
+    /* The brightness of white in HDR, in cd/m2. */
+    int hdr_white;
     char current_path[4096];
     char current_kind[16];
 } owe_app_t;

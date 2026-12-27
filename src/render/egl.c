@@ -18,7 +18,7 @@ struct owe_gl_prog {
     GLint uv_loc;
     GLint tex_loc;
     GLint alpha_loc;
-    GLint hdr_loc;
+    GLint hdr_white_loc;
     GLint uv_offset_loc;
     GLint uv_scale_loc;
     GLuint vbo;
@@ -57,23 +57,22 @@ static const char *fs_src = "in vec2 vuv;\n"
                             "uniform float alpha;\n"
                             "uniform vec2 uv_offset;\n"
                             "uniform vec2 uv_scale;\n"
-                            "uniform bool hdr;\n"
+                            "uniform float hdr_white;\n"
                             "out vec4 frag;\n"
-                            /* sRGB to BT.2020 PQ, with white at 203 cd/m2, where
-                             * the compositor expects the white of a PQ surface. */
+                            /* sRGB to BT.2020 PQ. */
                             "vec3 pq(vec3 c) {\n"
                             "  c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)),\n"
                             "          vec3(greaterThan(c, vec3(0.04045))));\n"
                             "  c = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880,\n"
                             "           0.0433, 0.0114, 0.8956) * c;\n"
-                            "  c = pow(c * 203.0 / 10000.0, vec3(0.1593017578125));\n"
+                            "  c = pow(c * hdr_white / 10000.0, vec3(0.1593017578125));\n"
                             "  return pow((0.8359375 + 18.8515625 * c) / (1.0 + 18.6875 * c),\n"
                             "             vec3(78.84375));\n"
                             "}\n"
                             "void main() {\n"
                             "  vec2 uv = vuv * uv_scale + uv_offset;\n"
                             "  vec4 c = texture(tex, uv);\n"
-                            "  if (hdr) c.rgb = pq(c.rgb);\n"
+                            "  if (hdr_white > 0.0) c.rgb = pq(c.rgb);\n"
                             "  float a = c.a * alpha;\n"
                             "  frag = vec4(c.rgb * a, a);\n"
                             "}\n";
@@ -147,7 +146,7 @@ static int blit_init(struct owe_gl_prog *b, bool gles) {
     b->uv_loc = glGetAttribLocation(b->prog, "uv");
     b->tex_loc = glGetUniformLocation(b->prog, "tex");
     b->alpha_loc = glGetUniformLocation(b->prog, "alpha");
-    b->hdr_loc = glGetUniformLocation(b->prog, "hdr");
+    b->hdr_white_loc = glGetUniformLocation(b->prog, "hdr_white");
     b->uv_offset_loc = glGetUniformLocation(b->prog, "uv_offset");
     b->uv_scale_loc = glGetUniformLocation(b->prog, "uv_scale");
     glGenVertexArrays(1, &b->vao);
@@ -541,7 +540,7 @@ void owe_egl_draw_texture(struct owe_egl *egl, struct owe_output *out, unsigned 
     glBindTexture(GL_TEXTURE_2D, tex);
     glUniform1i(b->tex_loc, 0);
     glUniform1f(b->alpha_loc, alpha);
-    glUniform1i(b->hdr_loc, out->hdr);
+    glUniform1f(b->hdr_white_loc, out->hdr ? (float)out->hdr_white : 0.0f);
     glUniform2f(b->uv_offset_loc, off_u, off_v);
     glUniform2f(b->uv_scale_loc, scale_u, scale_v);
     glBindVertexArray(b->vao);
@@ -596,7 +595,7 @@ void owe_egl_draw_texture_overlay(struct owe_egl *egl, struct owe_output *out, u
     glBindTexture(GL_TEXTURE_2D, tex);
     glUniform1i(b->tex_loc, 0);
     glUniform1f(b->alpha_loc, alpha);
-    glUniform1i(b->hdr_loc, out->hdr);
+    glUniform1f(b->hdr_white_loc, out->hdr ? (float)out->hdr_white : 0.0f);
     glUniform2f(b->uv_offset_loc, off_u, off_v);
     glUniform2f(b->uv_scale_loc, scale_u, scale_v);
     glBindVertexArray(b->vao);

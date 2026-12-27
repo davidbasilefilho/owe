@@ -290,7 +290,8 @@ media is silent. Source files remain intact.
 - A PQ or HLG video in an MP4 or Matroska file that names its curve in the
   header plays as HDR when a screen is in HDR mode and the compositor supports
   `wp_color_management_v1` with BT.2020 PQ. The compositor converts it for the
-  screens that are not. In every other case, and in the lock feed and
+  screens that are not. White is as bright as Hyprland's `sdr_max_luminance`
+  makes ordinary windows, and nothing is brighter than the screen. In every other case, and in the lock feed and
   snapshots, `libmpv` tone maps it to sRGB.
 - The renderer uses desktop OpenGL 3.2 or later. If the driver has no
   such context, as on some ARM SoCs, the renderer uses OpenGL ES 3.0 or later.

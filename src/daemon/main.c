@@ -341,6 +341,20 @@ static int switch_to_shell(void) {
     return 0;
 }
 
+/* What the renderer shows as white in HDR, in cd/m2, or 0 when it was not told. */
+static int g_last_white;
+
+/* HDR video follows the brightness that Hyprland gives ordinary windows. */
+static void sync_hdr_white(void) {
+    int white = owed_hypr_hdr_white(g_app.hypr);
+    char line[64];
+    if (!g_app.supervisor || !white || white == g_last_white ||
+        !owed_render_is_alive(g_app.supervisor))
+        return;
+    snprintf(line, sizeof(line), "{\"cmd\":\"hdr-white\",\"nits\":%d}", white);
+    if (owed_supervisor_send(g_app.supervisor, line, NULL, 0) == 0) g_last_white = white;
+}
+
 static int ensure_renderer(void) {
     owed_app_t *app = &g_app;
     int64_t now = monotonic_ms();
@@ -357,6 +371,9 @@ static int ensure_renderer(void) {
     }
     app->renderer_retry_at_ms = 0;
     owed_supervisor_fade(app->supervisor, app->config.fade_ms);
+    /* This can be a new process. */
+    g_last_white = 0;
+    sync_hdr_white();
     return 0;
 }
 
@@ -1522,6 +1539,8 @@ void owed_app_on_renderer_restarted(void) {
     g_app.transition_release_pending = false;
     g_last_skip[0] = '\0';
     g_skip_synced = false;
+    g_last_white = 0;
+    sync_hdr_white();
     owed_supervisor_fade(g_app.supervisor, g_app.config.fade_ms);
     owed_app_apply_policy();
 }
@@ -1919,6 +1938,7 @@ int main(int argc, char **argv) {
         release_held_transition();
         owed_app_poll_intro();
         sync_output_skips();
+        sync_hdr_white();
         process_shell_handoff();
         process_theme_loop();
         if (g_app.engine == OWE_ENGINE_RENDERER && !g_app.intro_active &&

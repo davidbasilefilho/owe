@@ -684,23 +684,36 @@ int main(void) {
         snprintf(bright, sizeof(bright), "%s/bright.mp4", root);
         char *mp4[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0x949494:s=128x72:r=30:d=3,"
                        "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
-                       "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", bright, NULL};
+                       "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-x264-params",
+                       "mastering-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(2100000,1)",
+                       bright, NULL};
         CHECK(owe_spawn_capture("ffmpeg", mp4, log, sizeof(log), 10000) == 0);
-        verify(!owe_mpv_set_hdr(app.mpv, true, 0), "an sRGB video never renders as HDR");
+        verify(!owe_mpv_set_hdr(app.mpv, true, 0, 203), "an sRGB video never renders as HDR");
         snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", bright);
         command(line);
         await_video();
         run_ms(100);
         memcpy(sdr, samples[0], sizeof(sdr));
-        verify(owe_mpv_set_hdr(app.mpv, true, 0), "a PQ video renders as HDR where a screen shows it");
+        verify(owe_mpv_set_hdr(app.mpv, true, 0, 203), "a PQ video renders as HDR where a screen shows it");
         owe_mpv_render_output(app.mpv, &outputs[0]);
         glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, hdr);
         unsigned char peak[4];
-        owe_mpv_set_hdr(app.mpv, true, 600);
+        owe_mpv_set_hdr(app.mpv, true, 600, 203);
         owe_mpv_render_output(app.mpv, &outputs[0]);
         glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, peak);
         printf("PQ white on a screen of 600 cd/m2: %u\n", peak[0]);
         verify(abs(peak[0] - 148) <= 3, "the peak of the screen leaves the white of HDR video alone");
+        /* 500 cd/m2 is code 172. The screen reaches 600 cd/m2, code 177. */
+        unsigned char raised[4], limited[4], raised_still[4];
+        owe_mpv_set_hdr(app.mpv, true, 600, 500);
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, raised);
+        owe_mpv_set_hdr(app.mpv, true, 600, 1000);
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, limited);
+        printf("PQ white at 500 cd/m2: %u, at 1000 on a screen of 600: %u\n", raised[0], limited[0]);
+        verify(abs(raised[0] - 172) <= 3, "HDR video has the white that the user gave ordinary windows");
+        verify(limited[0] <= 178, "HDR video is never brighter than the screen");
         snprintf(snapshot, sizeof(snapshot), "%s/bright.ppm", root);
         CHECK(owe_mpv_snapshot(app.mpv, snapshot, 128, 72) == 0);
         FILE *file = fopen(snapshot, "rb");
@@ -709,13 +722,18 @@ int main(void) {
         const uint8_t white[] = {255, 255, 255, 255};
         GLuint texture = owe_egl_tex_from_rgba(app.egl, white, 1, 1);
         outputs[0].hdr = true;
+        outputs[0].hdr_white = 203;
         owe_egl_draw_texture(app.egl, &outputs[0], texture, 1, 1, 1);
-        outputs[0].hdr = false;
+        outputs[0].hdr_white = 500;
         glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, overlay);
+        owe_egl_draw_texture(app.egl, &outputs[0], texture, 1, 1, 1);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, raised_still);
+        outputs[0].hdr = false;
         owe_egl_tex_free(app.egl, texture);
         printf("PQ white: HDR %u, sRGB %u, snapshot %u, still on HDR %u\n", hdr[0], sdr[0], saved[0], overlay[0]);
         verify(abs(hdr[0] - 148) <= 2 && abs(hdr[2] - 148) <= 2, "an HDR output gets the PQ values of the video");
-        verify(abs(overlay[0] - 148) <= 2 && abs(overlay[2] - 148) <= 2, "a still over HDR video has the white of the screen");
+        verify(abs(overlay[0] - 148) <= 2 && abs(overlay[2] - 148) <= 2, "a still over HDR video has the same white");
+        verify(abs(raised_still[0] - raised[0]) <= 3, "and it follows the white of ordinary windows too");
         verify(sdr[0] > 170 && abs(saved[0] - sdr[0]) <= 2, "sRGB outputs and snapshots of an HDR video are tone mapped");
         unlink(snapshot);
         unlink(bright);
