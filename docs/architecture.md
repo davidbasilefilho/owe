@@ -116,7 +116,8 @@ paused, and plays only on `intro-play`, which the shell sends as its cover
 starts to lift, so the reveal opens on the clip's first frame. A held clip
 that is never asked for plays after 3 seconds. A
 renderer that is already on screen starts the intro from its still instead.
-The intro still fades into the still at EOF.
+The intro still fades into the still at EOF when no matching theme loop is eligible.
+When the still has an eligible theme loop, the daemon passes it in `"next"` on the intro load (including prepared login intros). The renderer chains the intro and copies of the loop in one mpv EDL and appends a pure-loop EDL as the next playlist item, so the final intro frame runs straight into the loop's first frame without a held still or shell round-trip and repeating never replays the intro. mpv opens the decoder again where the loop follows the intro, so a chained intro decodes four frames ahead to cover it. If either clip cannot play in an EDL, or only one of them is HDR, the daemon loads the loop directly on the active renderer at EOF, and a loop that fails to produce frames falls back to the still.
 Whoever reveals the intro can wait for its first frame instead of polling for it: `intro-wait-shown` is answered once the renderer has swapped a frame of the intro onto the screen, or when the intro ends without one, and `owe intro --print-shown` prints `shown` then.
 After an intro the daemon returns the engine to the shell. `intro-status`
 reports `running` and the last result, and `intro-stop` cancels.
@@ -203,6 +204,8 @@ state transitions. A video load reply means the renderer accepted the
 request, so the daemon polls the renderer status until the first frame
 presents. While the shell's still waits for that frame, it polls every 16 ms. A video that fails to decode, or that never presents a frame
 within five seconds, falls back to the last media that proved it plays.
+The renderer draws nothing while every screen is off, so those five seconds start
+once one is on again, and until then only the 2 second tick wakes the daemon.
 The renderer child is reaped on `SIGCHLD` and restarted with the current
 media when it dies. Only the daemon restart path spawns a replacement;
 individual IPC sends fail if the child has exited, preserving state recovery.

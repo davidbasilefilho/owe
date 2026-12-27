@@ -67,7 +67,7 @@ static void handle_status(struct owe_ipc_client *c) {
              "\"loaded_path\":%s,\"loaded_kind\":\"%s\","
              "\"job_running\":%s,\"failed_path\":%s,\"media_ready\":%s,\"engine\":\"%s\","
              "\"paused\":%s,\"reason\":\"%s\",\"always_animate\":%s,\"manual_pause\":%s,\"idle_pause\":%s,"
-             "\"fullscreen\":%s,\"window_visible\":%s,\"monitors_off\":%s,\"monitor_count\":%d,\"hdr_white\":%d,"
+             "\"fullscreen\":%s,\"screensaver\":%s,\"window_visible\":%s,\"monitors_off\":%s,\"monitor_count\":%d,\"hdr_white\":%d,"
              "\"on_battery\":%s,\"locked\":%s,\"render_alive\":%s,"
              "\"intro\":%s,\"intro_result\":\"%s\",\"drm_dpms\":%s}",
              source, app->source_kind, loaded, app->loaded_kind,
@@ -79,6 +79,7 @@ static void handle_status(struct owe_ipc_client *c) {
              app->policy && owed_policy_manual_pause(app->policy) ? "true" : "false",
              app->policy && owed_policy_idle_pause(app->policy) ? "true" : "false",
              app->hypr && owed_hypr_any_fullscreen(app->hypr) ? "true" : "false",
+             app->hypr && owed_hypr_screensaver(app->hypr) ? "true" : "false",
              app->hypr && owed_hypr_any_window_visible(app->hypr) ? "true" : "false",
              app->hypr && owed_hypr_all_monitors_off(app->hypr) ? "true" : "false",
              app->hypr ? owed_hypr_monitor_count(app->hypr) : 0,
@@ -255,8 +256,11 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
     } else if (strcmp(cmd, "refresh") == 0) {
         char resolved[4096];
         if (owed_watch_resolve_current(resolved, sizeof(resolved)) == 0) {
-            /* A playing intro already ends on this very still. */
-            if (!owed_app_intro_still_is(resolved)) {
+            /* A playing intro already ends on this very still. The theme-set
+             * hook asks after every switch, when the new background usually
+             * plays already; "force", from owe refresh, reloads it anyway. */
+            bool force = yyjson_get_bool(yyjson_obj_get(root, "force"));
+            if (!owed_app_intro_still_is(resolved) && (force || !owed_app_background_is_current(resolved))) {
                 app->source_path[0] = '\0';
                 app->loaded_path[0] = '\0';
                 owed_app_on_background_changed(resolved);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/types.h>
@@ -31,6 +32,15 @@ enum owed_intro_phase {
     OWE_INTRO_FINISHING = 3,
 };
 
+/* Tells a file from another one put at the same path. */
+typedef struct owed_file_id {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    struct timespec ctime;
+} owed_file_id_t;
+
 typedef struct owed_app {
     owe_config_t config;
     struct owed_watch *watch;
@@ -51,6 +61,7 @@ typedef struct owed_app {
     bool transition_release_pending;
     int64_t shell_stop_at_ms;
     int64_t shell_retry_at_ms;
+    int64_t shell_resuspend_at_ms;
     /* A shell call that timed out may still run once the busy shell gets to
      * it, so after a failed release the shell is asked to draw the still again. */
     bool shell_resync;
@@ -65,6 +76,11 @@ typedef struct owed_app {
     off_t intro_prepared_size;
     struct timespec intro_prepared_mtime;
     struct timespec intro_prepared_ctime;
+    /* The theme loop chained into the prepared intro, or empty. */
+    char intro_prepared_loop[4096];
+    bool intro_prepared_loop_pinned;
+    int intro_prepared_loop_fd;
+    struct stat intro_prepared_loop_stat;
     /* A login intro prepared at startup: until this time the shell keeps the
      * still it draws by itself, without a handoff the intro would undo. */
     int64_t login_intro_until_ms;
@@ -72,6 +88,9 @@ typedef struct owed_app {
 
     char source_path[4096];
     char source_kind[16];
+    /* The files the background link and source_path named when they were chosen. */
+    owed_file_id_t link_id;
+    owed_file_id_t source_id;
     /* The linked still's theme loop, the still while that loop is the source,
      * a loop that failed, and when a newly linked still may start its loop. */
     char loop_path[4096];
@@ -93,6 +112,9 @@ typedef struct owed_app {
     char transition_from[4096];
     bool media_pending;
     bool media_ready;
+    /* Set when a pending load waited with all screens off, so turning a screen
+     * back on grants a full fresh ready deadline. */
+    bool media_waited_off;
     int64_t media_deadline_ms;
 
     owed_async_job_t *job;
@@ -108,6 +130,9 @@ typedef struct owed_app {
     int intro_hold; /* 1 while an intro shows its first frame, paused, until asked to play */
     int64_t intro_hold_until_ms; /* when a held intro plays anyway */
     char intro_path[4096];
+    /* The theme loop eligible to follow the active intro, or empty. */
+    char intro_loop_path[4096];
+    owed_file_id_t intro_loop_id;
     bool intro_shown; /* the intro's first frame reached the screen */
     bool intro_renderer_lost; /* the renderer restarted under the intro, which it no longer has */
     /* Requests answered once the intro's first frame is on screen, or the intro
@@ -129,6 +154,7 @@ typedef struct owed_app {
 owed_app_t *owed_app_get(void);
 
 void owed_app_on_background_changed(const char *resolved_path);
+bool owed_app_background_is_current(const char *resolved_path);
 void owed_app_on_policy_changed(void);
 void owed_app_on_job_done(void);
 void owed_app_on_renderer_restarted(void);
