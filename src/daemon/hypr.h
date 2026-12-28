@@ -18,6 +18,9 @@ bool owed_hypr_locked(struct owed_hypr *h);
 bool owed_hypr_screensaver(struct owed_hypr *h);
 bool owed_hypr_animations_off(struct owed_hypr *h);
 int owed_hypr_monitor_count(struct owed_hypr *h);
+/* The brightness of ordinary white on the screens in HDR mode, in cd/m2, or 0
+ * when none is. The brightest one counts. */
+int owed_hypr_hdr_white(struct owed_hypr *h);
 const char *owed_hypr_covered_names(struct owed_hypr *h);
 void owed_hypr_refresh(struct owed_hypr *h);
 void owed_hypr_refresh_clients(struct owed_hypr *h);

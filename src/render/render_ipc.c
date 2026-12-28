@@ -110,7 +110,7 @@ static void handle_status(struct owe_render_ipc *ipc, struct owe_ipc_client *c) 
              "\"max_width\":%d,\"max_height\":%d,\"has_video\":%s,\"has_still\":%s,"
              "\"has_transition\":%s,\"transition_busy\":%s,\"transition_done\":%s,"
              "\"time_pos\":%.3f,\"hwdec\":%s,\"error\":%s,\"skipped\":%s,"
-             "\"intro\":%s,\"eof\":%s,\"drm_dpms\":%s,\"swaps\":%" PRIu64 ",\"swap_failures\":%" PRIu64 ","
+             "\"intro\":%s,\"eof\":%s,\"next_failed\":%s,\"drm_dpms\":%s,\"swaps\":%" PRIu64 ",\"swap_failures\":%" PRIu64 ","
              "\"presented\":%" PRIu64 "}",
              path, app ? app->current_kind : "",
              app && app->paused ? "true" : "false",
@@ -125,6 +125,7 @@ static void handle_status(struct owe_render_ipc *ipc, struct owe_ipc_client *c) 
              hwdec, error, skipped_json,
              app && app->intro ? "true" : "false",
               app && app->mpv && owe_mpv_eof(app->mpv) ? "true" : "false",
+              app && app->mpv && owe_mpv_next_failed(app->mpv) ? "true" : "false",
               owe_drm_dpms_enabled() ? "true" : "false", swaps, swap_failures,
               presented) >= 0)
         client_send(c, line);
@@ -170,6 +171,8 @@ static void start_feed(owe_app_t *app) {
         owe_still_unload(app->transition);
         owe_feed_start(app->feed);
         app->feeding = true;
+        /* The lock screen takes the frames as sRGB. */
+        owe_mpv_set_hdr(app->mpv, false, 0, 0);
         app->paused = false;
         owe_mpv_set_muted(app->mpv, true);
         owe_mpv_set_paused(app->mpv, !owe_feed_has_clients(app->feed));
@@ -182,6 +185,18 @@ static void pause_playback(owe_app_t *app) {
         stop_feed(app);
         owe_mpv_set_paused(app->mpv, true);
     }
+}
+
+/* The loop to follow an intro, or "" when none was sent or it cannot be read. */
+static const char *readable_next(yyjson_val *value) {
+    const char *next = value && yyjson_is_str(value) ? yyjson_get_str(value) : "";
+    struct stat st;
+    if (value && (!owe_json_path(value) || next[0] != '/' || stat(next, &st) != 0 ||
+                  !S_ISREG(st.st_mode) || access(next, R_OK) != 0)) {
+        OWE_WARN("Next loop is not a readable local file");
+        return "";
+    }
+    return next;
 }
 
 static void handle_load(struct owe_render_ipc *ipc, struct owe_ipc_client *c, yyjson_val *root) {
@@ -209,6 +224,7 @@ static void handle_load(struct owe_render_ipc *ipc, struct owe_ipc_client *c, yy
         yyjson_val *vmute = yyjson_obj_get(root, "mute");
         yyjson_val *vfrom = yyjson_obj_get(root, "from");
         const char *from = vfrom && yyjson_is_str(vfrom) ? yyjson_get_str(vfrom) : "";
+        const char *next = readable_next(yyjson_obj_get(root, "next"));
         bool once = yyjson_is_bool(vonce) && yyjson_get_bool(vonce);
         bool mute = yyjson_is_bool(vmute) && yyjson_get_bool(vmute);
         bool prepare = yyjson_get_bool(yyjson_obj_get(root, "prepare"));
@@ -217,7 +233,8 @@ static void handle_load(struct owe_render_ipc *ipc, struct owe_ipc_client *c, yy
             OWE_WARN("Transition image is not a readable local file");
             from = "";
         }
-        if (owe_mpv_load(app->mpv, path, !once && !prepare) != 0) {
+        if (((once || prepare) && *next ? owe_mpv_load_chained(app->mpv, path, next)
+                                        : owe_mpv_load(app->mpv, path, !once && !prepare)) != 0) {
             send_err(c, "video load failed");
             return;
         }
@@ -383,6 +400,8 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
          * intro-start plays on from it. */
         bool hold = strcmp(cmd, "intro-hold") == 0;
         if (app && strcmp(app->current_kind, "video") == 0 && (app->preparing || (app->intro && app->paused && !hold))) {
+            const char *next = readable_next(yyjson_obj_get(root, "next"));
+            if (*next) owe_mpv_move_next(app->mpv, next);
             app->preparing = false;
             app->intro = true;
             app->paused = hold;
@@ -392,7 +411,7 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
             send_ok(c, NULL);
         } else send_err(c, "no prepared intro");
     } else if (strcmp(cmd, "intro-show") == 0) {
-        if (app && app->intro && owe_still_has_image(app->transition)) {
+        if (app && (app->intro || app->intro_waiting) && owe_still_has_image(app->transition)) {
             app->intro_waiting = false;
             owe_app_request_render();
             send_ok(c, NULL);
@@ -466,6 +485,14 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
             owe_wayland_set_skipped(app->wl, names);
         }
         send_ok(c, NULL);
+    } else if (strcmp(cmd, "hdr-white") == 0) {
+        yyjson_val *nits = yyjson_obj_get(root, "nits");
+        if (app && yyjson_is_int(nits) && yyjson_get_sint(nits) >= 1 &&
+            yyjson_get_sint(nits) <= 10000) {
+            app->hdr_white = (int)yyjson_get_sint(nits);
+            owe_app_request_render();
+            send_ok(c, NULL);
+        } else send_err(c, "White must be an integer from 1 to 10000");
     } else if (strcmp(cmd, "fade") == 0) {
         yyjson_val *vms = yyjson_obj_get(root, "ms");
         if (app && vms && yyjson_is_int(vms) && yyjson_get_sint(vms) >= 0 &&
